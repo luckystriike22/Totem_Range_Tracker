@@ -1,0 +1,7 @@
+## Interface: 120100, 120105, 16001, 50504, 38000, 20506, 11508, 11509
+## Title: Totem Range Tracker
+## Notes: Tracks your totems and shows an out-of-range indicator based on your distance from each totem's placement location. Blizzard restricts some combat-related addon calculations; it is unclear whether this totem-only use falls within those restrictions. Use at your own risk. The author cannot guarantee Blizzard's approval.
+## Version: 1.0.0
+## SavedVariables: TotemRangeSettings, TotemRangeDB
+
+TotemRangeTracker.lua
