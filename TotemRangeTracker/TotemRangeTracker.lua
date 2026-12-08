@@ -78,6 +78,7 @@ local NUM_SLOTS = 4
 local QUESTION_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local PLACE_WINDOW = 3            -- seconds after a totem cast in which a slot update counts as that placement
 local VERIFY_INTERVAL = 0.5       -- seconds between checks that each tracked totem still exists
+local UPDATE_INTERVAL = 0.5        -- UI refresh; aura changes are handled by events
 local TOTEM_CALL_SPELL = 437009   -- Totemic Call: relocates active totems
 local TOTEM_CALL_NAME = "Totemic Call"
 local TOTEM_RECALL_SPELL = 36936  -- Totemic Recall: destroys active totems
@@ -95,6 +96,13 @@ local TOTEM_AURA_BUFFS = {
     ["Mana Spring Totem"]    = "Mana Spring",
     ["Windfury Totem"]    = "Windfury"
 }
+local function NormalizeTotemName(name)
+    if not name then return nil end
+    name = name:gsub("%s*%(%s*[Rr]ank%s+%d+%)$", "")
+    name = name:gsub("%s+[Rr]ank%s+%d+$", "")
+    return name:gsub("%s+[IVXLCDMivxlcdm]+$", "")
+end
+
 local AURA_NAME_TO_KEY = {}
 for totemName, buffName in pairs(TOTEM_AURA_BUFFS) do
     local key = buffName:lower()
@@ -103,13 +111,19 @@ for totemName, buffName in pairs(TOTEM_AURA_BUFFS) do
     AURA_NAME_TO_KEY[totemKey] = key
     AURA_NAME_TO_KEY[totemKey:gsub(" totem$", "")] = key
 end
+local function AuraKeyForName(name)
+    if not name then return nil end
+    local key = name:lower()
+    return AURA_NAME_TO_KEY[key] or AURA_NAME_TO_KEY[NormalizeTotemName(name):lower()]
+end
+
 local AURA_SCAN_MAX_ID = 500000
 local AURA_SCAN_BUDGET_MS = 6
 local MIN_SCALE, MAX_SCALE = 0.5, 3
 local DEFAULT_SCALE = 1
 local DEFAULT_ORIENTATION = "vertical"
 
-local active = {}          -- [slot] = { name, element, placedAt, duration, x, y, continent, confirmedAt }
+local active = {}          -- [slot] = { name, baseName, buffName, range, element, placedAt, duration, x, y, continent, confirmedAt }
 local icons = {}           -- [slot] = frame
 local lastText = {}        -- [slot] = last distance string shown
 local lastState = {}       -- [slot] = "ok" | "out" | "unknown"
@@ -117,6 +131,7 @@ local auraTrackers = {}    -- [slot] = AuraContainer and its in/out clips
 local auraSpellIDs = {}    -- [lowercase aura name] = { [spellID] = true }
 local auraSpellIDReady = {} -- [lowercase aura name] = true once every rank has been scanned
 local auraScanTargets = {} -- [lowercase aura name] = display name
+local auraStatusByKey = {} -- [lowercase aura name] = latest readable direct player-aura result
 local auraScanNext
 local auraScanner = CreateFrame("Frame")
 local lastCastName         -- name of the last single-totem spell you cast
@@ -127,10 +142,70 @@ local function chat(msg)
     print("|cff33ccff[TotemRange]|r " .. msg)
 end
 
+local function debugChat(msg, force)
+    if force or (TotemRangeSettings and TotemRangeSettings.debugLogging) then
+        chat(msg)
+    end
+end
+
 -- Returns the value only if the game lets addons read it. Secret values become nil.
 local function Plain(v)
     if issecretvalue and issecretvalue(v) then return nil end
     return v
+end
+
+local lastBuffLogAt = {}
+local lastBuffLogSnapshot = {}
+
+local function LogActiveBuffs(context, force)
+    if not force and not (TotemRangeSettings and TotemRangeSettings.debugLogging) then return end
+
+    local now = GetTime()
+    if not force and now - (lastBuffLogAt[context] or 0) < 2 then return end
+    lastBuffLogAt[context] = now
+
+    if not (C_UnitAuras and C_UnitAuras.GetBuffDataByIndex) then
+        debugChat("Active buffs (" .. context .. "): aura API unavailable.", force)
+        return
+    end
+
+    local entries, auraCount, unreadable, readSucceeded = {}, 0, 0, false
+    for index = 1, 40 do
+        local ok, aura = pcall(C_UnitAuras.GetBuffDataByIndex, "player", index, "HELPFUL")
+        if ok then
+            readSucceeded = true
+            if not aura then break end
+
+            auraCount = auraCount + 1
+            local name, spellID = Plain(aura.name), Plain(aura.spellId)
+            if name then
+                entries[#entries + 1] = name .. (spellID and " (ID " .. tostring(spellID) .. ")" or "")
+            else
+                unreadable = unreadable + 1
+            end
+        else
+            entries[#entries + 1] = "<aura read failed at index " .. index .. ">"
+        end
+    end
+
+    if not readSucceeded then
+        debugChat("Active buffs (" .. context .. "): aura data could not be read.", force)
+        return
+    end
+    if auraCount == 0 then
+        entries[1] = "none"
+    elseif unreadable > 0 then
+        entries[#entries + 1] = string.format("%d aura name(s) protected", unreadable)
+    elseif #entries == 0 then
+        entries[1] = string.format("%d aura name(s) protected", auraCount)
+    end
+
+    table.sort(entries)
+    local snapshot = table.concat(entries, ", ")
+    if force or snapshot ~= lastBuffLogSnapshot[context] then
+        debugChat("Active buffs (" .. context .. "): " .. snapshot, force)
+        lastBuffLogSnapshot[context] = snapshot
+    end
 end
 
 -- Icon for a spell. Spell icons are not hidden in combat, unlike totem icons.
@@ -277,7 +352,7 @@ end
 
 local function ApplyAuraFilter(slot, totemName, force)
     local tracker = auraTrackers[slot]
-    local buffName = TOTEM_AURA_BUFFS[totemName]
+    local buffName = TOTEM_AURA_BUFFS[NormalizeTotemName(totemName)]
     local key = buffName and buffName:lower()
     local ids = key and auraSpellIDs[key]
     if not tracker or not key or not auraSpellIDReady[key] or not ids or not next(ids) then
@@ -392,27 +467,28 @@ local function InitializeAuraSpellIDs()
     end
 end
 
-local function ReadTotemAura(totemName)
-    if InCombatLockdown() or not (C_UnitAuras and C_UnitAuras.GetBuffDataByIndex) then return nil end
-    local buffName = TOTEM_AURA_BUFFS[totemName]
-    if not buffName then return nil end
+local lastAuraCheckLog = {}
 
-    local key = buffName:lower()
-    local ids = auraSpellIDs[key]
-    local readable = false
-    for index = 1, 40 do
-        local ok, aura = pcall(C_UnitAuras.GetBuffDataByIndex, "player", index, "HELPFUL")
-        if ok then
-            readable = true
-            if not aura then return false end
-            local spellID, name = Plain(aura.spellId), Plain(aura.name)
-            local auraKey = name and AURA_NAME_TO_KEY[name:lower()]
-            if (spellID and ids and ids[spellID]) or auraKey == key then
-                return true
-            end
-        end
+local function LogTotemAuraCheck(slot, totemName, buffName, hasBuff, matchedName, matchedID, matchedBy, filterApplied)
+    if not (TotemRangeSettings and TotemRangeSettings.debugLogging) then return end
+
+    local detail
+    if hasBuff == true then
+        detail = string.format("matched %s (ID %s) by %s",
+            matchedName or buffName, tostring(matchedID or "unknown"), matchedBy or "aura")
+    elseif hasBuff == false then
+        detail = "expected buff not found in readable player buffs"
+    else
+        detail = "direct aura read unavailable; AuraContainer filter "
+            .. (filterApplied and "applied" or "not applied")
     end
-    if readable then return false end
+
+    local line = string.format("Aura check slot %d: placed=%s, lookup=%s, %s.",
+        slot, totemName, buffName or "unmapped", detail)
+    if lastAuraCheckLog[slot] ~= line then
+        debugChat(line)
+        lastAuraCheckLog[slot] = line
+    end
 end
 
 local function LearnTotemAuraSpellIDs()
@@ -423,13 +499,21 @@ local function LearnTotemAuraSpellIDs()
         TotemRangeDB.totemAuraSpellIDs = saved
     end
     local changed = {}
+    local trackedKeys, matches = {}, {}
+    for slot = 1, NUM_SLOTS do
+        local totem = active[slot]
+        local buffName = totem and totem.buffName
+        if buffName then trackedKeys[buffName:lower()] = true end
+    end
 
+    local readable = false
     for index = 1, 40 do
         local ok, aura = pcall(C_UnitAuras.GetBuffDataByIndex, "player", index, "HELPFUL")
         if ok then
+            readable = true
             if not aura then break end
             local spellID, name = Plain(aura.spellId), Plain(aura.name)
-            local key = name and AURA_NAME_TO_KEY[name:lower()]
+            local key = AuraKeyForName(name)
             if spellID and key then
                 local ids = auraSpellIDs[key]
                 if not ids then
@@ -444,12 +528,37 @@ local function LearnTotemAuraSpellIDs()
                     changed[key] = true
                 end
             end
+
+            for buffKey in pairs(trackedKeys) do
+                if not matches[buffKey] then
+                    local ids = auraSpellIDs[buffKey]
+                    local idMatch = spellID and ids and ids[spellID]
+                    if idMatch or key == buffKey then
+                        matches[buffKey] = {
+                            hasBuff = true,
+                            name = name,
+                            spellID = spellID,
+                            matchedBy = idMatch and "spell ID" or "name",
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    if readable then
+        for buffKey in pairs(trackedKeys) do
+            auraStatusByKey[buffKey] = matches[buffKey] or { hasBuff = false }
+        end
+    else
+        for buffKey in pairs(trackedKeys) do
+            auraStatusByKey[buffKey] = nil
         end
     end
 
     for slot = 1, NUM_SLOTS do
         local totem = active[slot]
-        local buffName = totem and TOTEM_AURA_BUFFS[totem.name]
+        local buffName = totem and totem.buffName
         if buffName and changed[buffName:lower()] then
             ApplyAuraFilter(slot, totem.name, true)
         end
@@ -634,6 +743,10 @@ local function OnTotemUpdate(slot)
     -- Is this update a new placement? Yes if it follows a totem cast we just saw.
     -- Otherwise only record a totem we don't already track.
     local recent = pendingCast and (GetTime() - pendingCast.time) < PLACE_WINDOW
+    if recent and active[slot] and active[slot].placementCastTime == pendingCast.time then
+        active[slot].confirmedAt = GetTime()
+        return
+    end
     if not recent then
         if active[slot] then
             active[slot].confirmedAt = GetTime()
@@ -657,15 +770,27 @@ local function OnTotemUpdate(slot)
         x, y, continent = GetPlayerPosition()
     end
 
+    local baseName = NormalizeTotemName(tname)
+    local buffName = TOTEM_AURA_BUFFS[baseName]
     active[slot] = {
         name = tname,
+        baseName = baseName,
+        buffName = buffName,
+        range = RANGE[baseName] or DEFAULT_RANGE,
         element = ELEMENT[slot],
         placedAt = GetTime(),
-        duration = duration or DURATION[tname] or DEFAULT_DURATION,
+        duration = duration or DURATION[baseName] or DEFAULT_DURATION,
         x = x, y = y, continent = continent,
         confirmedAt = GetTime(),
+        placementCastTime = recent and pendingCast.time or nil,
     }
+    local castID = recent and pendingCast and pendingCast.spellID
+    debugChat(string.format("Placed %s in %s slot%s; aura lookup: %s -> %s.",
+        tname, ELEMENT[slot] or "unknown", castID and string.format(" (spell ID %d)", castID) or "",
+        baseName, buffName or "unmapped"))
+    lastAuraCheckLog[slot] = nil
     ApplyAuraFilter(slot, tname)
+    LearnTotemAuraSpellIDs()
 
     -- New totem in this slot: forget the old label and state so the cache starts fresh
     lastText[slot] = nil
@@ -695,7 +820,18 @@ local function UpdateIcons()
         VerifyAll()
     end
 
-    local px, py, pcont = GetPlayerPosition()
+    local hasKnownTotemPosition = false
+    for slot = 1, NUM_SLOTS do
+        local totem = active[slot]
+        if totem and totem.x and totem.y then
+            hasKnownTotemPosition = true
+            break
+        end
+    end
+    local px, py, pcont
+    if hasKnownTotemPosition then
+        px, py, pcont = GetPlayerPosition()
+    end
     local inInstance = IsInInstance()
     local inCombat = InCombatLockdown()
     local pulse = 0.5 + 0.5 * math.sin(now * 8)
@@ -709,7 +845,7 @@ local function UpdateIcons()
                 ClearSlot(slot)
             else
                 local f = icons[slot]
-                local range = RANGE[t.name] or DEFAULT_RANGE
+                local range = t.range
                 local auraTracker = auraTrackers[slot]
 
                 -- dist stays nil when the player's position or the totem's position is unknown
@@ -721,13 +857,27 @@ local function UpdateIcons()
                 if auraTracker and auraTracker.filterName ~= t.name then
                     ApplyAuraFilter(slot, t.name)
                 end
-                local needsAuraFallback = inInstance and dist == nil and TOTEM_AURA_BUFFS[t.name]
-                local hasBuff
+
+                local buffName = t.buffName
+                local needsAuraFallback = inInstance and dist == nil and buffName
+                if needsAuraFallback then
+                    LogActiveBuffs("checking " .. buffName, false)
+                end
+                local hasBuff, matchedName, matchedID, matchedBy
                 if needsAuraFallback and not inCombat then
-                    hasBuff = ReadTotemAura(t.name)
+                    local cachedAura = auraStatusByKey[buffName:lower()]
+                    if cachedAura then
+                        hasBuff = cachedAura.hasBuff
+                        matchedName = cachedAura.name
+                        matchedID = cachedAura.spellID
+                        matchedBy = cachedAura.matchedBy
+                    end
                 end
                 local filterApplied = auraTracker and auraTracker.filterName == t.name
                 local showAuraStatus = needsAuraFallback and (hasBuff ~= nil or filterApplied) or false
+                if needsAuraFallback then
+                    LogTotemAuraCheck(slot, t.name, buffName, hasBuff, matchedName, matchedID, matchedBy, filterApplied)
+                end
                 SetAuraIndicatorVisible(slot, showAuraStatus, hasBuff)
 
                 -- Only touch the label when its text actually changed
@@ -738,7 +888,14 @@ local function UpdateIcons()
                     lastText[slot] = text
                 end
 
-                local state = (dist == nil and "unknown") or (dist > range and "out") or "ok"
+                local state
+                if dist ~= nil then
+                    state = dist > range and "out" or "ok"
+                elseif needsAuraFallback and hasBuff ~= nil then
+                    state = hasBuff and "ok" or "out"
+                else
+                    state = "unknown"
+                end
 
                 if state == "out" then
                     -- Pulse animates every tick, so this one has to run each time
@@ -757,7 +914,7 @@ local function UpdateIcons()
     end
 end
 
-C_Timer.NewTicker(0.1, UpdateIcons)
+C_Timer.NewTicker(UPDATE_INTERVAL, UpdateIcons)
 
 -- Describes the saved location in words
 local function DescribeLocation()
@@ -899,6 +1056,7 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
         TotemRangeSettings.scale = TotemRangeSettings.scale or DEFAULT_SCALE
         TotemRangeSettings.orientation = TotemRangeSettings.orientation or DEFAULT_ORIENTATION
         TotemRangeSettings.hidden = TotemRangeSettings.hidden or false
+        TotemRangeSettings.debugLogging = TotemRangeSettings.debugLogging == true
         ApplyPosition()
         ApplyLayout()
         ApplyVisibility()
@@ -980,6 +1138,23 @@ SlashCmdList["TOTEMRANGE"] = function(msg)
         chat("Position reset.")
     elseif cmd == "status" then
         ShowStatus()
+    elseif cmd == "buffs" then
+        LogActiveBuffs("manual", true)
+    elseif cmd == "logging" then
+        if arg == "" or arg == "toggle" then
+            TotemRangeSettings.debugLogging = not TotemRangeSettings.debugLogging
+        elseif arg == "on" then
+            TotemRangeSettings.debugLogging = true
+        elseif arg == "off" then
+            TotemRangeSettings.debugLogging = false
+        else
+            chat("Usage: /totemrange logging [on|off|toggle]")
+            return
+        end
+        lastAuraCheckLog = {}
+        lastBuffLogAt = {}
+        lastBuffLogSnapshot = {}
+        chat("Diagnostic logging " .. (TotemRangeSettings.debugLogging and "enabled." or "disabled."))
     elseif cmd == "set" then
         local s, o = arg:match("^(%S+)%s+(%S+)$")
         if not s then
@@ -1025,6 +1200,6 @@ SlashCmdList["TOTEMRANGE"] = function(msg)
         ApplyLayout()
         chat("Stack set to vertical.")
     else
-        chat("Commands: /totemrange (opens the window) | lock | unlock | hide | show | reset | status | set <scale> <h|v> | scale <0.5-3> | horizontal | vertical")
+        chat("Commands: /totemrange (opens the window) | lock | unlock | hide | show | reset | status | buffs | logging [on|off|toggle] | set <scale> <h|v> | scale <0.5-3> | horizontal | vertical")
     end
 end
