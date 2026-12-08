@@ -1,5 +1,14 @@
 local ADDON_NAME = ...
 
+-- UI sizing; adjust these values to resize the totem slots and their labels.
+local ELEMENT_SIZE = 40
+local DISTANCE_TEXT_SIZE = 10
+local AURA_TEXT_SIZE = 9
+local AURA_CLIP_IN_TEXT_SIZE = 10
+local AURA_CLIP_OUT_TEXT_SIZE = 9
+local TIMER_SIZE_RATIO = 0.68
+local OUT_OF_RANGE_FADE_DURATION = 0.45
+
 -- Effect range in yards per totem name.
 -- Verified against WoW Forever spell data unless marked UNVERIFIED.
 -- Anything not listed uses DEFAULT_RANGE.
@@ -71,9 +80,8 @@ local DURATION = {
 -- Totem slots: 1 = Fire, 2 = Earth, 3 = Water, 4 = Air
 local ELEMENT = { [1] = "Fire", [2] = "Earth", [3] = "Water", [4] = "Air" }
 
-local ICON_SIZE = 40
 local SLOT_GAP = 6
-local SLOT_STEP = ICON_SIZE + SLOT_GAP
+local SLOT_STEP = ELEMENT_SIZE + SLOT_GAP
 local NUM_SLOTS = 4
 local QUESTION_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 local PLACE_WINDOW = 3            -- seconds after a totem cast in which a slot update counts as that placement
@@ -211,8 +219,14 @@ end
 -- Icon for a spell. Spell icons are not hidden in combat, unlike totem icons.
 local function SpellIcon(spellID)
     if not spellID then return nil end
-    local ok, tex = pcall(C_Spell.GetSpellTexture, spellID)
-    if ok then return tex end
+    if C_Spell and C_Spell.GetSpellTexture then
+        local ok, tex = pcall(C_Spell.GetSpellTexture, spellID)
+        if ok and tex then return tex end
+    end
+    if GetSpellInfo then
+        local ok, _, _, texture = pcall(GetSpellInfo, spellID)
+        if ok then return Plain(texture) end
+    end
     return nil
 end
 
@@ -250,7 +264,7 @@ local function CreateAuraTracker(host, slot)
     end
 
     local status = CreateFrame("Frame", nil, host)
-    status:SetSize(ICON_SIZE, ICON_SIZE)
+    status:SetSize(ELEMENT_SIZE, ELEMENT_SIZE)
     status:SetPoint("TOPLEFT", host, "TOPLEFT")
     status:SetFrameLevel(host:GetFrameLevel() + 10)
     status:EnableMouse(false)
@@ -265,7 +279,7 @@ local function CreateAuraTracker(host, slot)
     local groupOK = pcall(auraContainer.AddAuraGroup, auraContainer, groupKey, "HELPFUL", {
         candidateFilters = { includeSpellIDs = { [1] = true } },
         maxFrameCount = 1,
-        layout = { elementWidth = ICON_SIZE + 1, elementHeight = ICON_SIZE },
+        layout = { elementWidth = ELEMENT_SIZE + 1, elementHeight = ELEMENT_SIZE },
         initializeFrame = function(auraButton)
             if auraButton.SetMouseMotionEnabled then auraButton:SetMouseMotionEnabled(false) end
             if auraButton.SetMouseClickEnabled then auraButton:SetMouseClickEnabled(false) end
@@ -288,17 +302,17 @@ local function CreateAuraTracker(host, slot)
     missingClip:SetFrameLevel(status:GetFrameLevel() + 1)
 
     local inText = activeClip:CreateFontString(nil, "OVERLAY")
-    inText:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+    inText:SetFont(STANDARD_TEXT_FONT, AURA_CLIP_IN_TEXT_SIZE, "OUTLINE")
     inText:SetPoint("CENTER", status, "CENTER")
-    inText:SetText("IN\nRANGE")
+    inText:SetText("IN")
     inText:SetJustifyH("CENTER")
     inText:SetJustifyV("MIDDLE")
     inText:SetTextColor(0.2, 1, 0.2)
 
     local outText = missingClip:CreateFontString(nil, "OVERLAY")
-    outText:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    outText:SetFont(STANDARD_TEXT_FONT, AURA_CLIP_OUT_TEXT_SIZE, "OUTLINE")
     outText:SetPoint("CENTER", status, "CENTER")
-    outText:SetText("OUT OF\nRANGE")
+    outText:SetText("OUT")
     outText:SetJustifyH("CENTER")
     outText:SetJustifyV("MIDDLE")
     outText:SetTextColor(1, 0.3, 0.3)
@@ -327,7 +341,7 @@ local function SetAuraIndicatorVisible(slot, visible, hasBuff)
             tracker.activeClip:SetAlpha(0)
             tracker.missingClip:SetAlpha(0)
         end
-        icon.auraText:SetText(hasBuff and "IN\nRANGE" or "OUT OF\nRANGE")
+        icon.auraText:SetText(hasBuff and "IN" or "OUT")
         icon.auraText:SetTextColor(hasBuff and 0.2 or 1, hasBuff and 1 or 0.3, hasBuff and 0.2 or 0.3)
         icon.auraText:Show()
     elseif visible and tracker then
@@ -492,6 +506,7 @@ local function LogTotemAuraCheck(slot, totemName, buffName, hasBuff, matchedName
 end
 
 local function LearnTotemAuraSpellIDs()
+    if TotemRangeSettings and TotemRangeSettings.hideInInstances and IsInInstance() then return end
     if InCombatLockdown() or not (C_UnitAuras and C_UnitAuras.GetBuffDataByIndex) then return end
     local saved = TotemRangeDB.totemAuraSpellIDs
     if type(saved) ~= "table" then
@@ -595,19 +610,44 @@ end)
 -- Each slot: icon with a duration sweep and a centered distance label
 for slot = 1, NUM_SLOTS do
     local f = CreateFrame("Frame", nil, container)
-    f:SetSize(ICON_SIZE, ICON_SIZE)
+    f:SetSize(ELEMENT_SIZE, ELEMENT_SIZE)
     f:EnableMouse(false)
 
+    local iconSize = ELEMENT_SIZE * 0.78
     local tex = f:CreateTexture(nil, "ARTWORK")
-    tex:SetAllPoints(f)
-    tex:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    tex:SetSize(iconSize, iconSize)
+    tex:SetPoint("CENTER")
+    tex:SetTexCoord(0, 1, 0, 1)
+    local mask = f:CreateMaskTexture()
+    mask:SetTexture("Interface\\CharacterFrame\\TempPortraitAlphaMask",
+        "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    mask:SetAllPoints(tex)
+    tex:AddMaskTexture(mask)
     f.tex = tex
+
+    local border = f:CreateTexture(nil, "OVERLAY")
+    border:SetAtlas("UI-HUD-UnitFrame-TotemFrame")
+    border:SetSize(ELEMENT_SIZE * 1.02, ELEMENT_SIZE * 1.02)
+    border:SetPoint("CENTER", f, "CENTER", ELEMENT_SIZE / 37, -ELEMENT_SIZE * 1.5 / 37)
 
     -- Duration sweep. Countdown numbers are off so the center shows distance instead.
     local cd = CreateFrame("Cooldown", nil, f, "CooldownFrameTemplate")
-    cd:SetAllPoints(f)
+    local timerSize = ELEMENT_SIZE * TIMER_SIZE_RATIO
+    cd:SetSize(timerSize, timerSize)
+    cd:SetPoint("CENTER")
     cd:SetHideCountdownNumbers(true)
+    if cd.SetDrawEdge then cd:SetDrawEdge(false) end
     cd:EnableMouse(false)
+    local circleMask = C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("CircleMask")
+    local swipeTexture = circleMask and (circleMask.file or circleMask.filename)
+    if swipeTexture and cd.SetSwipeTexture and cd.SetTexCoordRange
+        and circleMask.leftTexCoord and circleMask.topTexCoord
+        and circleMask.rightTexCoord and circleMask.bottomTexCoord then
+        cd:SetSwipeTexture(swipeTexture)
+        cd:SetTexCoordRange(
+            { x = circleMask.leftTexCoord, y = circleMask.topTexCoord },
+            { x = circleMask.rightTexCoord, y = circleMask.bottomTexCoord })
+    end
     f.cd = cd
 
     -- Distance label, drawn above the sweep
@@ -616,14 +656,23 @@ for slot = 1, NUM_SLOTS do
     label:SetFrameLevel(cd:GetFrameLevel() + 5)
     label:EnableMouse(false)
 
+    local outOfRangePulse = f:CreateAnimationGroup()
+    outOfRangePulse:SetLooping("BOUNCE")
+    local fade = outOfRangePulse:CreateAnimation("Alpha")
+    fade:SetFromAlpha(1)
+    fade:SetToAlpha(0.2)
+    fade:SetDuration(OUT_OF_RANGE_FADE_DURATION)
+    fade:SetSmoothing("IN_OUT")
+    f.outOfRangePulse = outOfRangePulse
+
     local dist = label:CreateFontString(nil, "OVERLAY")
-    dist:SetFont(STANDARD_TEXT_FONT, 13, "OUTLINE")
+    dist:SetFont(STANDARD_TEXT_FONT, DISTANCE_TEXT_SIZE, "OUTLINE")
     dist:SetPoint("CENTER", label, "CENTER", 0, 0)
     dist:SetText("")
     f.dist = dist
 
     local auraText = label:CreateFontString(nil, "OVERLAY")
-    auraText:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    auraText:SetFont(STANDARD_TEXT_FONT, AURA_TEXT_SIZE, "OUTLINE")
     auraText:SetPoint("CENTER", label, "CENTER", 0, 0)
     auraText:SetJustifyH("CENTER")
     auraText:SetJustifyV("MIDDLE")
@@ -646,9 +695,10 @@ local function ApplyPosition()
     end
 end
 
--- Show or hide the whole stack. Tracking keeps running while it is hidden.
+-- Show or hide the stack according to the saved visibility options.
 local function ApplyVisibility()
-    if TotemRangeSettings.hidden then
+    local hideInInstance = TotemRangeSettings.hideInInstances and IsInInstance()
+    if TotemRangeSettings.hidden or hideInInstance then
         container:Hide()
     else
         container:Show()
@@ -681,9 +731,9 @@ local function ApplyLayout()
     local horizontal = TotemRangeSettings.orientation == "horizontal"
     container:SetScale(TotemRangeSettings.scale or DEFAULT_SCALE)
     if horizontal then
-        container:SetSize(NUM_SLOTS * SLOT_STEP - SLOT_GAP, ICON_SIZE)
+        container:SetSize(NUM_SLOTS * SLOT_STEP - SLOT_GAP, ELEMENT_SIZE)
     else
-        container:SetSize(ICON_SIZE, NUM_SLOTS * SLOT_STEP - SLOT_GAP)
+        container:SetSize(ELEMENT_SIZE, NUM_SLOTS * SLOT_STEP - SLOT_GAP)
     end
     Layout()
     if RefreshConfig then RefreshConfig() end
@@ -693,8 +743,13 @@ local function ClearSlot(slot)
     active[slot] = nil
     lastText[slot] = nil
     lastState[slot] = nil
+    local icon = icons[slot]
+    icon.outOfRangePulse:Stop()
+    icon:SetAlpha(1)
+    icon.tex:SetVertexColor(1, 1, 1)
+    icon.dist:SetTextColor(1, 1, 1)
     SetAuraIndicatorVisible(slot, false, nil)
-    icons[slot].cd:Clear()
+    icon.cd:Clear()
     Layout()
 end
 
@@ -785,19 +840,27 @@ local function OnTotemUpdate(slot)
         placementCastTime = recent and pendingCast.time or nil,
     }
     local castID = recent and pendingCast and pendingCast.spellID
-    debugChat(string.format("Placed %s in %s slot%s; aura lookup: %s -> %s.",
-        tname, ELEMENT[slot] or "unknown", castID and string.format(" (spell ID %d)", castID) or "",
-        baseName, buffName or "unmapped"))
+    local castName = recent and pendingCast.name or "not captured"
+    local castInfo = castID and string.format("%s (ID %d)", castName, castID) or castName
+    local inInstance, instanceType = IsInInstance()
+    local place = inInstance and (instanceType or "instance") or "open world"
+    local combatState = InCombatLockdown() and "combat" or "out of combat"
+    debugChat(string.format("Placed %s in %s slot; cast=%s; context=%s, %s; aura lookup: %s -> %s.",
+        tname, ELEMENT[slot] or "unknown", castInfo, place, combatState, baseName, buffName or "unmapped"))
     lastAuraCheckLog[slot] = nil
     ApplyAuraFilter(slot, tname)
     LearnTotemAuraSpellIDs()
 
     -- New totem in this slot: forget the old label and state so the cache starts fresh
+    local f = icons[slot]
+    f.outOfRangePulse:Stop()
+    f:SetAlpha(1)
+    f.tex:SetVertexColor(1, 1, 1)
+    f.dist:SetTextColor(1, 1, 1)
     lastText[slot] = nil
     lastState[slot] = nil
 
     -- Icon: the game's totem icon if readable, otherwise the spell's own icon
-    local f = icons[slot]
     local texture = icon
         or (recent and SpellIcon(pendingCast.spellID))
         or QUESTION_ICON
@@ -810,7 +873,14 @@ end
 local lastVerify = 0
 
 local function UpdateIcons()
+    if TotemRangeSettings and TotemRangeSettings.hidden then return end
     if not next(active) then return end  -- nothing placed, nothing to do
+    if TotemRangeSettings and TotemRangeSettings.hideInInstances and IsInInstance() then
+        if container:IsShown() then container:Hide() end
+        return
+    elseif not container:IsShown() then
+        container:Show()
+    end
 
     local now = GetTime()
 
@@ -834,8 +904,6 @@ local function UpdateIcons()
     end
     local inInstance = IsInInstance()
     local inCombat = InCombatLockdown()
-    local pulse = 0.5 + 0.5 * math.sin(now * 8)
-
     for slot = 1, NUM_SLOTS do
         local t = active[slot]
         if t then
@@ -898,12 +966,13 @@ local function UpdateIcons()
                 end
 
                 if state == "out" then
-                    -- Pulse animates every tick, so this one has to run each time
-                    f:SetAlpha(0.35 + 0.65 * pulse)
-                    f.tex:SetVertexColor(1, 0.25 + 0.25 * pulse, 0.25 + 0.25 * pulse)
-                    f.dist:SetTextColor(1, 0.3, 0.3)
-                elseif lastState[slot] ~= state then
-                    -- Back to normal (in range or unknown): reset once, not every tick
+                    if lastState[slot] ~= "out" then
+                        f.tex:SetVertexColor(1, 0.35, 0.35)
+                        f.dist:SetTextColor(1, 0.3, 0.3)
+                        f.outOfRangePulse:Play()
+                    end
+                elseif lastState[slot] == "out" then
+                    f.outOfRangePulse:Stop()
                     f:SetAlpha(1)
                     f.tex:SetVertexColor(1, 1, 1)
                     f.dist:SetTextColor(1, 1, 1)
@@ -937,7 +1006,7 @@ end
 -- Config window
 ---------------------------------------------------------------------------
 local configFrame = CreateFrame("Frame", "TotemRangeConfig", UIParent, "BasicFrameTemplateWithInset")
-configFrame:SetSize(280, 220)
+configFrame:SetSize(300, 280)
 configFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 configFrame:SetFrameStrata("DIALOG")
 configFrame:SetMovable(true)
@@ -1006,6 +1075,26 @@ lockCheck:SetScript("OnClick", function(self)
     RefreshConfig()
 end)
 
+local hideCheck = CreateFrame("CheckButton", "TotemRangeHideCheck", configFrame, "UICheckButtonTemplate")
+hideCheck:SetPoint("TOPLEFT", configFrame, "TOPLEFT", 16, -190)
+hideCheck.text = hideCheck.Text or _G["TotemRangeHideCheckText"]
+if hideCheck.text then hideCheck.text:SetText("Hide tracker") end
+hideCheck:SetScript("OnClick", function(self)
+    if configFrame.syncing then return end
+    TotemRangeSettings.hidden = self:GetChecked() and true or false
+    ApplyVisibility()
+end)
+
+local hideInInstancesCheck = CreateFrame("CheckButton", "TotemRangeHideInInstancesCheck", configFrame, "UICheckButtonTemplate")
+hideInInstancesCheck:SetPoint("TOPLEFT", configFrame, "TOPLEFT", 16, -220)
+hideInInstancesCheck.text = hideInInstancesCheck.Text or _G["TotemRangeHideInInstancesCheckText"]
+if hideInInstancesCheck.text then hideInInstancesCheck.text:SetText("Hide in instances (skip updates)") end
+hideInInstancesCheck:SetScript("OnClick", function(self)
+    if configFrame.syncing then return end
+    TotemRangeSettings.hideInInstances = self:GetChecked() and true or false
+    ApplyVisibility()
+end)
+
 -- Copies the saved settings into the window's controls without triggering their handlers
 function RefreshConfig()
     if not configFrame:IsShown() and not configFrame.everShown then return end
@@ -1021,6 +1110,8 @@ function RefreshConfig()
     horizBtn:SetEnabled(not horizontal)
 
     lockCheck:SetChecked(TotemRangeSettings.locked and true or false)
+    hideCheck:SetChecked(TotemRangeSettings.hidden and true or false)
+    hideInInstancesCheck:SetChecked(TotemRangeSettings.hideInInstances and true or false)
 
     configFrame.syncing = false
 end
@@ -1036,6 +1127,32 @@ local function ToggleConfig()
     else
         configFrame:Show()
     end
+end
+
+local settingsPanel = CreateFrame("Frame", "TotemRangeSettingsPanel", UIParent)
+settingsPanel.name = "Totem Range Tracker"
+
+local settingsTitle = settingsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+settingsTitle:SetPoint("TOPLEFT", settingsPanel, "TOPLEFT", 16, -16)
+settingsTitle:SetText("Totem Range Tracker")
+
+local settingsDescription = settingsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+settingsDescription:SetPoint("TOPLEFT", settingsTitle, "BOTTOMLEFT", 0, -12)
+settingsDescription:SetWidth(550)
+settingsDescription:SetJustifyH("LEFT")
+settingsDescription:SetText("Open the Totem Range Tracker configuration window to adjust its scale, orientation, and position.")
+
+local openConfigButton = CreateFrame("Button", nil, settingsPanel, "UIPanelButtonTemplate")
+openConfigButton:SetSize(220, 28)
+openConfigButton:SetPoint("TOPLEFT", settingsDescription, "BOTTOMLEFT", 0, -16)
+openConfigButton:SetText("Open Totem Range Tracker")
+openConfigButton:SetScript("OnClick", ToggleConfig)
+
+if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
+    local category = Settings.RegisterCanvasLayoutCategory(settingsPanel, settingsPanel.name)
+    Settings.RegisterAddOnCategory(category)
+elseif InterfaceOptions_AddCategory then
+    InterfaceOptions_AddCategory(settingsPanel)
 end
 
 -- Events
@@ -1056,6 +1173,7 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
         TotemRangeSettings.scale = TotemRangeSettings.scale or DEFAULT_SCALE
         TotemRangeSettings.orientation = TotemRangeSettings.orientation or DEFAULT_ORIENTATION
         TotemRangeSettings.hidden = TotemRangeSettings.hidden or false
+        TotemRangeSettings.hideInInstances = TotemRangeSettings.hideInInstances == true
         TotemRangeSettings.debugLogging = TotemRangeSettings.debugLogging == true
         ApplyPosition()
         ApplyLayout()
@@ -1067,12 +1185,13 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
         end
     elseif event == "PLAYER_ENTERING_WORLD" then
         LearnTotemAuraSpellIDs()
+        ApplyVisibility()
     elseif event == "UNIT_AURA" and arg1 == "player" then
         LearnTotemAuraSpellIDs()
     elseif event == "PLAYER_TOTEM_UPDATE" then
         OnTotemUpdate(arg1)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" and arg1 == "player" then
-        local spellName = C_Spell.GetSpellName(arg3)
+        local spellName = SpellName(arg3)
         if arg3 == TOTEM_RECALL_SPELL or spellName == TOTEM_RECALL_NAME then
             ClearAllSlots()
             pendingCast = nil
@@ -1128,10 +1247,12 @@ SlashCmdList["TOTEMRANGE"] = function(msg)
         TotemRangeSettings.hidden = true
         ApplyVisibility()
         chat("Stack hidden. Use /totemrange show to bring it back.")
+        RefreshConfig()
     elseif cmd == "show" then
         TotemRangeSettings.hidden = false
         ApplyVisibility()
         chat("Stack shown.")
+        RefreshConfig()
     elseif cmd == "reset" then
         TotemRangeSettings.point = nil
         ApplyPosition()
